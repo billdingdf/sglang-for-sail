@@ -1236,6 +1236,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             out_cache_loc=out_cache_loc,
         )
 
+    @staticmethod
+    def _slice_query(q, start, end):
+        return q[start:end]
+
+    def _graph_head_gates(self, x, weights_raw, q_scale, weights_proj_lora):
+        if self.use_dsa_indexer_fusion:
+            return scale_head_gate_graph(
+                weights_raw, self.n_heads**-0.5, self.softmax_scale, q_scale
+            )
+        if weights_proj_lora:
+            raise RuntimeError(GRAPH_WEIGHTS_PROJ_LORA_ERROR)
+        return logits_head_gate_graph(
+            x,
+            self.weights_proj.weight,
+            self.n_heads**-0.5,
+            self.softmax_scale,
+            q_scale,
+        )
+
     def _quantize_query(
         self, query: torch.Tensor, act_quant
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2768,23 +2787,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 x_for_gate = x
 
             if in_piecewise_or_breakable_cuda_graph:
-                if self.use_dsa_indexer_fusion:
-                    weights = scale_head_gate_graph(
-                        weights_raw,
-                        self.n_heads**-0.5,
-                        self.softmax_scale,
-                        q_scale,
-                    )
-                else:
-                    if weights_proj_lora:
-                        raise RuntimeError(GRAPH_WEIGHTS_PROJ_LORA_ERROR)
-                    weights = logits_head_gate_graph(
-                        x_for_gate,
-                        self.weights_proj.weight,
-                        self.n_heads**-0.5,
-                        self.softmax_scale,
-                        q_scale,
-                    )
+                weights = self._graph_head_gates(
+                    x_for_gate, weights_raw, q_scale, weights_proj_lora
+                )
             elif self.use_dsa_indexer_fusion:
                 weights = self._scale_head_gates(weights_raw, q_scale)
             elif weights_proj_lora:

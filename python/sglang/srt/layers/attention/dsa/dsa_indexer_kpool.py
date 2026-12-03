@@ -62,9 +62,20 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
-from sglang.srt.runtime_context import get_device, get_exec
+from sglang.srt.runtime_context import get_device, get_exec, get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def dsa_indexer_kpool_cls():
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention.dsa_indexer import (
+            SailIndexerKPool,
+        )
+
+        return SailIndexerKPool
+    return IndexerKPool
+
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -135,6 +146,8 @@ def _mqa_logits_row_chunks(
 
 
 class IndexerKPool(MultiPlatformOp):
+    _mqa_logits_row_chunks = staticmethod(_mqa_logits_row_chunks)
+
     def __init__(
         self,
         hidden_size: int,
@@ -244,6 +257,9 @@ class IndexerKPool(MultiPlatformOp):
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
 
+    def _quantize_query(self, query, act_quant):
+        return act_quant(query, self.block_size, self.scale_fmt)
+
     @torch.compile(dynamic=True)
     def _get_logits_head_gate(self, x: torch.Tensor, q_scale: torch.Tensor):
         weights, _ = self.weights_proj(x.float())
@@ -304,7 +320,11 @@ class IndexerKPool(MultiPlatformOp):
                 return (
                     torch.empty(
                         (0, self.head_dim),
-                        dtype=torch.float8_e4m3fn,
+                        dtype=getattr(
+                            get_token_to_kv_pool(),
+                            "index_k_dtype",
+                            torch.float8_e4m3fn,
+                        ),
                         device=slot_k.device,
                     ),
                     torch.empty((0,), dtype=torch.float32, device=slot_k.device),
@@ -1232,7 +1252,7 @@ class IndexerKPool(MultiPlatformOp):
             page_table_row_index=page_table_row_index_all,
             topk_offsets=topk_offsets_all,
             topk_row_starts=ks_per_q,
-            row_chunks=_mqa_logits_row_chunks(
+            row_chunks=self._mqa_logits_row_chunks(
                 num_rows=n_real, num_cols=total_k_rows, device=device
             ),
             out_rows=total_q,
@@ -1448,7 +1468,7 @@ class IndexerKPool(MultiPlatformOp):
                 page_table_row_index=None,
                 topk_offsets=topk_offsets_local,
                 topk_row_starts=None,
-                row_chunks=_mqa_logits_row_chunks(
+                row_chunks=self._mqa_logits_row_chunks(
                     num_rows=q_len, num_cols=pool_seq_len, device=q_fp8.device
                 ),
                 out_rows=None,
@@ -1605,6 +1625,7 @@ class IndexerKPool(MultiPlatformOp):
                 write_loc=plan.write_loc,
                 out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
                 num_draft_tokens=num_draft_tokens,
+                plan_bs=plan.req.shape[0],
                 round_scale=self.scale_fmt is not None,
                 effective_n_per_batch=plan.effective_n_per_batch,
             )
@@ -1616,7 +1637,7 @@ class IndexerKPool(MultiPlatformOp):
                 assert self.compress_gate_stream is not None
                 self.alt_stream.wait_stream(self.compress_gate_stream)
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                q_fp8, q_scale = self._quantize_query(query, act_quant)
                 weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
             with torch.cuda.stream(self.alt_stream):
                 _compress_write()
@@ -1624,7 +1645,7 @@ class IndexerKPool(MultiPlatformOp):
         else:
             _compress_write()
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                q_fp8, q_scale = self._quantize_query(query, act_quant)
                 weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
 
         if not return_indices:
@@ -1804,12 +1825,12 @@ class IndexerKPool(MultiPlatformOp):
             with torch.cuda.stream(self.alt_stream):
                 kpool_extend_cache = compress_write()
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                q_fp8, q_scale = self._quantize_query(query, act_quant)
                 weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
             current_stream.wait_stream(self.alt_stream)
         else:
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                q_fp8, q_scale = self._quantize_query(query, act_quant)
             kpool_extend_cache = compress_write()
             if return_indices:
                 weights = self._resolve_head_gate_weights(x, q_scale, head_weights)

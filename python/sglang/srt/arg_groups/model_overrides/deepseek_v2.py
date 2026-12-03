@@ -134,6 +134,10 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     )
 
     if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import configure_dsa
+
+            overrides.update(configure_dsa(cfg, hf_config))
         if not is_kimi_k31(hf_config):
             overrides.update(_dsa_dcp_overrides(cfg))
         # Set attention backend for DeepSeek
