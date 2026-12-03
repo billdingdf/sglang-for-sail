@@ -684,8 +684,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
         key = MooncakeBufferKey(BufferKind.STAGING, len(self._staging_keys))
-        self.transport.register(key, ptr, size, self.kv_args.gpu_id)
         self._staging_keys[ptr] = key
+        try:
+            self.transport.register(key, ptr, size, self.kv_args.gpu_id)
+        except Exception:
+            # Transport records the key before engine registration; remove that record on failure too.
+            try:
+                self._deregister_staging_memory(ptr)
+            except Exception:
+                logger.warning(
+                    "Failed to deregister staging memory after registration failure",
+                    exc_info=True,
+                )
+            raise
+
+    def _deregister_staging_memory(self, ptr: int) -> None:
+        key = self._staging_keys.get(ptr)
+        if key is not None:
+            self.transport.deregister([key])
+            self._staging_keys.pop(ptr)
 
     def _init_staging_buffers(self, count: int):
         from sglang.srt.disaggregation.common.staging_handler import (
@@ -1066,7 +1083,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return None
 
     def _publish_peer_registration(
-        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+        self,
+        mooncake_session_id: str,
+        decode_kv_args: KVArgsRegisterInfo,
+        *,
+        rejection_reason: Optional[str] = None,
     ) -> Optional[str]:
         """Record this peer's state-layout verdict, then publish its metadata.
 
@@ -1076,7 +1097,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = kv_layout_mismatch or state_mismatch
+        mismatch = rejection_reason or kv_layout_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -1752,9 +1773,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         page_bytes = index_k.page_bytes
         page_size = self.kv_args.page_size
         value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
-        if (
-            page_bytes != page_size * (value_bytes + scale_bytes)
-            or (page_size * value_bytes) % scale_bytes
+        if page_bytes != page_size * (value_bytes + scale_bytes) or (
+            scale_bytes and (page_size * value_bytes) % scale_bytes
         ):
             raise ValueError(
                 f"DSA index-K page of {page_bytes} bytes does not split into "
@@ -1764,6 +1784,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE(kpham-sgl): a page holds its tokens' keys, then their scales;
         # each part is addressed in units of its own width.
         for width, offset in ((value_bytes, 0), (scale_bytes, page_size * value_bytes)):
+            # BF16 index-K has only a key region, with no scale region.
+            if width == 0:
+                continue
             units_per_page = page_bytes // width
             src_units = (
                 src_rows // page_size * units_per_page
@@ -3894,6 +3917,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
+    def _register_prefill_peer(
+        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+    ) -> Optional[str]:
+        decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
+            decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
+        )
+        pack_buffer_failure = None
+        if decode_kv_args.requires_dcp_relayout:
+            num_entries = len(self.kv_args.kv_item_lens)
+            num_draft = self.kv_args.num_draft_entries
+            dst_item_lens: List[Optional[int]] = [decode_kv_args.dst_kv_item_len] * (
+                num_entries - num_draft
+            ) + [None] * num_draft
+            decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
+                dst_item_lens,
+                decode_kv_args.dst_dcp_size,
+                draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
+            )
+            try:
+                self._init_dcp_pack_buffers_once(
+                    decode_kv_args.dst_dcp_size, include_draft=True
+                )
+            except Exception as exc:
+                pack_buffer_failure = f"DCP pack buffer initialization failed: {exc}"
+
+        # Publish the failure and peer metadata under one lock so send threads cannot observe a usable peer first.
+        return self._publish_peer_registration(
+            mooncake_session_id,
+            decode_kv_args,
+            rejection_reason=pack_buffer_failure,
+        )
+
     def start_prefill_thread(self):
         recv = self._make_worker_recv(self.server_socket)
 
@@ -3918,25 +3973,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
                     decode_kv_args = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
-                        decode_kv_args.dst_dcp_size,
-                        decode_kv_args.dst_dcp_rank,
-                    )
-                    if decode_kv_args.requires_dcp_relayout:
-                        num_entries = len(self.kv_args.kv_item_lens)
-                        num_draft = self.kv_args.num_draft_entries
-                        dst_item_lens: List[Optional[int]] = [
-                            decode_kv_args.dst_kv_item_len
-                        ] * (num_entries - num_draft) + [None] * num_draft
-                        decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
-                            dst_item_lens,
-                            decode_kv_args.dst_dcp_size,
-                            draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
-                        )
-                        self._init_dcp_pack_buffers_once(
-                            decode_kv_args.dst_dcp_size, include_draft=True
-                        )
-                    layout_mismatch = self._publish_peer_registration(
+                    layout_mismatch = self._register_prefill_peer(
                         mooncake_session_id, decode_kv_args
                     )
                     if layout_mismatch is not None:
