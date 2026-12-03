@@ -1559,6 +1559,9 @@ class DeepseekSparseAttnBackend(
             gathered = torch.cat([gathered, gathered.new_zeros(pad, gathered.shape[1])])
         return gathered.view(kv_cache.dtype)
 
+    def _gather_sparse_prefix_kv(self, kv_cache, page_table):
+        return dequantize_k_cache_paged_dsa(kv_cache, page_table)
+
     def _read_v2p(self) -> Optional[torch.Tensor]:
         """The full sub-pool's live virtual->physical page table when the ids
         `req_to_token` holds are virtual (the unified pool), else None. Every
@@ -3047,7 +3050,7 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged_dsa(
+                    kv_cache = self._gather_sparse_prefix_kv(
                         kv_cache, page_table_1_flattened
                     )
                 else:
