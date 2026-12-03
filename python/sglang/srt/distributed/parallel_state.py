@@ -2314,7 +2314,16 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            overlap = getattr(_ATTN_CP, "attn_cp_overlap_group", None)
+            cp_groups = () if overlap is None else (_ATTN_CP, overlap)
+            for group in (
+                *cp_groups,
+                _DCP,
+                _ATTN_TP,
+                _SHARED_EXPERTS_TP,
+                _MOE_EP,
+                _MOE_TP,
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -2762,6 +2771,21 @@ def initialize_model_parallel(
             backend,
             use_message_queue_broadcaster=envs.SGLANG_USE_MESSAGE_QUEUE_BROADCASTER.get(),
             group_name="attn_cp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().is_sail and parallel.enable_prefill_cp:
+        from sglang.srt.hardware_backend.sail.attention import init_dsa_cp_overlap_group
+
+        init_dsa_cp_overlap_group(
+            _ATTN_CP,
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
             recovered_rank=recovered_rank,
             rank_offset=rank_offset,
             max_world_size=max_world_size,
@@ -3256,6 +3280,7 @@ def destroy_model_parallel():
     global _SHARED_EXPERTS_TP
     global _ATTN_TP
     global _TP
+    global _ATTN_CP
     if (
         _SHARED_EXPERTS_TP is not None
         and _SHARED_EXPERTS_TP is not _ATTN_TP
@@ -3263,6 +3288,11 @@ def destroy_model_parallel():
     ):
         _SHARED_EXPERTS_TP.destroy()
     _SHARED_EXPERTS_TP = None
+
+    overlap = getattr(_ATTN_CP, "attn_cp_overlap_group", None)
+    if overlap is not None:
+        overlap.destroy()
+        del _ATTN_CP.attn_cp_overlap_group
 
     if _TP:
         _TP.destroy()
@@ -3288,7 +3318,6 @@ def destroy_model_parallel():
         _MOE_TP.destroy()
     _MOE_TP = None
 
-    global _ATTN_CP
     global _MOE_DP
     # Destroy _MOE_DP before _ATTN_CP since it may alias _ATTN_CP.
     # Only destroy if not aliasing another group.
