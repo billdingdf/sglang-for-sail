@@ -8,6 +8,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
@@ -112,6 +113,22 @@ def configure_kv_cache_dtype(
         )
         kv_cache_dtype = model_dtype
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
+        kv_cache_dtype_str = "auto"
+
+    if (
+        is_draft_worker
+        and is_dflash
+        and get_platform().is_sail
+        and speculative_draft_attention_backend == "flashmla"
+        and kv_cache_dtype != model_dtype
+    ):
+        # The same resolver serves pool budgeting and the actual draft runner; target KV dtype is unchanged.
+        logger.info(
+            "SAIL DFLASH FlashMLA draft uses compute-dtype KV: %s -> %s.",
+            kv_cache_dtype,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
         kv_cache_dtype_str = "auto"
 
     return kv_cache_dtype_str, kv_cache_dtype
