@@ -50,8 +50,17 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        round_beta_to_input_dtype: bool = False,
+        match_packed_verify: bool = False,
+    ):
         super().__init__()
+        self._match_packed_verify = match_packed_verify
+        self._recurrent_kwargs = (
+            {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
+        )
         self._triton_capture_signatures = OrderedDict()
 
     def _prepare_triton_capture(
@@ -405,8 +414,39 @@ class TritonGDNKernel(LinearAttnKernelBase):
         intermediate_state_indices: torch.Tensor,
         cache_steps: int,
         retrieve_parent_token: torch.Tensor,
+        u_states_buffer: torch.Tensor = None,
+        k_states_buffer: torch.Tensor = None,
+        g_states_buffer: torch.Tensor = None,
         **kwargs,
     ) -> torch.Tensor:
+        tuple_args = {}
+        if (
+            u_states_buffer is not None
+            or k_states_buffer is not None
+            or g_states_buffer is not None
+        ):
+            if is_cpu() or is_npu() or is_xpu():
+                raise NotImplementedError(
+                    "Lossless GDN verification is not supported on CPU, NPU, or XPU"
+                )
+            tuple_args = {
+                "u_states_buffer": u_states_buffer,
+                "k_states_buffer": k_states_buffer,
+                "g_states_buffer": g_states_buffer,
+            }
+        precision = self._recurrent_kwargs
+        if (
+            self._match_packed_verify
+            and retrieve_parent_token is None
+            and b.dtype == torch.bfloat16
+            and ssm_states.dtype in (torch.bfloat16, torch.float32)
+        ):
+            # Packed decode materializes sigmoid(beta) in BF16 and reloads
+            # the persisted recurrent state at each token boundary.
+            precision = {
+                "round_beta_to_input_dtype": True,
+                "round_state_to_bf16": ssm_states.dtype == torch.bfloat16,
+            }
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -421,6 +461,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             softplus_beta=1.0,
             softplus_threshold=20.0,
+            **precision,
             is_kda=False,
             # target_verify specific parameters
             disable_state_update=True,
@@ -428,4 +469,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
             intermediate_state_indices=intermediate_state_indices,
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
+            **tuple_args,
         )
