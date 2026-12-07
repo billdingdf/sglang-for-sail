@@ -79,15 +79,105 @@ defaults:
     shell: bash
 
 jobs:
+  framework-scope:
+    if: >-
+      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+       github.event.label.name == 'run-ci-ppu')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - name: Checkout the trusted base revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          filter: blob:none
+          persist-credentials: false
+      - name: Check the PR diff for framework changes
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the revisions for this run, including removed and renamed paths.
+          git fetch --unshallow --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
+          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          git diff --name-only --no-renames -z "$MERGE_BASE" "$HEAD_SHA" > "$RUNNER_TEMP/ppu-changed-paths"
+          required=false
+          registered_tests=()
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.[mM][dD]|*.mdx|*.rst) ;;
+              # PPU inputs and benchmarks take precedence over generic test exclusions.
+              test/ppu/*|test/registered/ppu/*|scripts/ci/ppu/*|\
+              benchmark/*|benchmarks/*|bench/*|benches/*|rust/sglang-bench/*|\
+              */benchmark/*|*/benchmarks/*|*/bench/*|*/benches/*|\
+              test/run_suite.py|python/sglang/test/ci/*|\
+              .github/workflows/pr-test-ppu.yml|.github/workflows/pr-test-ppu-extra.yml|\
+              .github/workflows/nightly-test-ppu.yml|.github/workflows/ppu-approval.yml|\
+              .github/workflows/pr-test-cpu-unit.yml)
+                required=true
+                break
+                ;;
+              test/registered/*.py) registered_tests+=("$path") ;;
+              */test/*|*/tests/*) ;;
+              docker/sgl-deep-gemm.Dockerfile|docker/sgl-deep-ep.Dockerfile|\
+              docker/sgl-deep-ep-v25.Dockerfile|docker/sgl-flash-mla.Dockerfile|\
+              python/*|sgl-kernel/*|rust/*|sgl-router/*|proto/*|3rdparty/*|scripts/build_*.sh)
+                required=true
+                break
+                ;;
+            esac
+          done < "$RUNNER_TEMP/ppu-changed-paths"
+          if [[ "$required" == false && ${#registered_tests[@]} -gt 0 ]]; then
+            required=$(python3 - "$MERGE_BASE" "$HEAD_SHA" "${registered_tests[@]}" <<'PY'
+          import ast
+          import subprocess
+          import sys
+
+          base, head, *paths = sys.argv[1:]
+          registers = {"register_cpu_ci", "register_ppu_ci"}
+          required = False
+          for path in paths:
+              for revision in (base, head):
+                  entry = subprocess.check_output(
+                      ["git", "ls-tree", "--full-tree", "-z", revision, "--", path]
+                  )
+                  if not entry:
+                      continue  # Added or deleted on this side of the diff.
+                  metadata, _ = entry.split(b"\t", 1)
+                  _, kind, oid = metadata.split()
+                  if kind != b"blob":
+                      continue
+                  source = subprocess.check_output(["git", "cat-file", "blob", oid])
+                  # Match the suite collector's top-level registration calls.
+                  for stmt in ast.parse(source, filename=path).body:
+                      if (
+                          isinstance(stmt, ast.Expr)
+                          and isinstance(stmt.value, ast.Call)
+                          and isinstance(stmt.value.func, ast.Name)
+                          and stmt.value.func.id in registers
+                      ):
+                          required = True
+              if required:
+                  break
+          print(str(required).lower())
+          PY
+            )
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
   pr-gate:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
            !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-pr-gate' || 'pr-gate' }}
-    if: >-
-      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
-      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
-       contains(fromJSON('["run-ci-ppu"]'), github.event.label.name))
+    needs: framework-scope
+    if: needs.framework-scope.outputs.required == 'true'
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
@@ -157,12 +247,20 @@ jobs:
 
   pr-test-ppu-finish:
     name: >-
-      ${{ needs.pr-gate.result == 'skipped' &&
+      ${{ needs.framework-scope.result == 'skipped' &&
           'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}
-    needs: [pr-gate, release-v0523, release-v100]
-    if: always() && needs.pr-gate.result != 'skipped'
+    needs: [framework-scope, pr-gate, release-v0523, release-v100]
+    if: >-
+      always() && (needs.framework-scope.result == 'failure' ||
+      needs.framework-scope.result == 'cancelled' ||
+      needs.framework-scope.outputs.required == 'true')
     runs-on: ubuntu-latest
     steps:
+      - name: Require a successful framework scope check
+        if: needs.framework-scope.result != 'success'
+        run: |
+          echo '::error::Could not determine whether the PR changes framework runtime code.'
+          exit 1
       - uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}

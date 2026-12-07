@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 import json
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -95,7 +98,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
         self.assertEqual(
             self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
-            ["pr-gate", "release-v0523", "release-v100"],
+            ["framework-scope", "pr-gate", "release-v0523", "release-v100"],
         )
         for name, workflow in self.workflows.items():
             conc = workflow["concurrency"]["group"]
@@ -154,6 +157,160 @@ class TestWorkflowTriggers(unittest.TestCase):
                 "workflows": [".github/workflows/pr-test-ppu-extra.yml"],
             },
         )
+
+    def test_default_ppu_workflow_skips_only_out_of_scope_prs(self):
+        jobs = self.workflows["pr"]["jobs"]
+        gate = jobs["pr-gate"]
+        finish = jobs["pr-test-ppu-finish"]
+
+        self.assertEqual(gate["needs"], "framework-scope")
+        self.assertEqual(gate["if"], "needs.framework-scope.outputs.required == 'true'")
+        self.assertIn("needs.framework-scope.result == 'skipped'", finish["name"])
+        self.assertIn("needs.framework-scope.outputs.required == 'true'", finish["if"])
+        for result in ("failure", "cancelled"):
+            self.assertIn(f"needs.framework-scope.result == '{result}'", finish["if"])
+        self.assertEqual(
+            finish["steps"][0]["if"], "needs.framework-scope.result != 'success'"
+        )
+
+    def test_framework_scope_classifies_runtime_and_ppu_ci_inputs(self):
+        scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
+        classify = scope[scope.index("required=false") :]
+        helpers = [
+            "python/sglang/kernels/aot/python/sgl_kernel/test_utils.py",
+            "python/sglang/srt/mem_cache/storage/tensorcast_store/test_tensorcast_host_allocator.py",
+            "python/sglang/srt/utils/bench_utils.py",
+            "rust/sglang-server/src/api_server/handlers/test_utils.rs",
+            "rust/sglang-server/src/api_server/http/openai/test_utils.rs",
+        ]
+        dockerfiles = [
+            "docker/sgl-deep-gemm.Dockerfile",
+            "docker/sgl-deep-ep.Dockerfile",
+            "docker/sgl-deep-ep-v25.Dockerfile",
+            "docker/sgl-flash-mla.Dockerfile",
+        ]
+        cases = [([path], "true") for path in helpers + dockerfiles]
+        cases.append(
+            (["docs/index.md", "python/sglang/srt/managers/scheduler.py"], "true")
+        )
+        cases.extend(
+            ([path], "true")
+            for path in (
+                "test/ppu/e2e/test_ppu_fast_sanity.py",
+                "test/ppu/policy/models/deepseek-v4-flash.yaml",
+                "test/ppu/golden/accuracy_deepseek_v4_flash.json",
+                "test/registered/ppu/test_sail_attention_backends.py",
+                "scripts/ci/ppu/recipe_select.py",
+                "scripts/ci/ppu/recipe_runner.py",
+                "scripts/ci/ppu/ppu_pr_result.cjs",
+                "test/run_suite.py",
+                "python/sglang/test/ci/ci_register.py",
+                "benchmark/bench_serving.py",
+                "python/sglang/kernels/jit/benchmark/bench_topk.py",
+                "python/sglang/multimodal_gen/benchmarks/benchmark_serving.py",
+                "rust/sglang-mm/bench/main.rs",
+                "sgl-router/benches/router.rs",
+                "rust/sglang-bench/src/main.rs",
+                "test/registered/benchmarks/bench_sampler.py",
+                ".github/workflows/pr-test-ppu.yml",
+                ".github/workflows/pr-test-ppu-extra.yml",
+                ".github/workflows/nightly-test-ppu.yml",
+                ".github/workflows/ppu-approval.yml",
+                ".github/workflows/pr-test-cpu-unit.yml",
+            )
+        )
+        cases.append(
+            (
+                [
+                    "test/ppu/AUTHORING.md",
+                    "scripts/ci/ppu/README.md",
+                    "docs/ppu/index.mdx",
+                    "benchmark/README.md",
+                    ".github/workflows/pr-title.yml",
+                    "scripts/ci/utils/unrelated_ci.py",
+                ],
+                "false",
+            )
+        )
+
+        for paths, expected in cases:
+            with self.subTest(paths=paths), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "ppu-changed-paths").write_bytes(
+                    b"".join(path.encode() + b"\0" for path in paths)
+                )
+                output = Path(tmp) / "output"
+                subprocess.run(
+                    ["bash", "-e", "-c", classify],
+                    env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output)),
+                    check=True,
+                )
+                self.assertEqual(output.read_text(), f"required={expected}\n")
+
+    def test_framework_scope_reads_cpu_and_ppu_registrations_on_both_sides(self):
+        scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
+        classify = scope[scope.index("MERGE_BASE=") :]
+        ppu = 'register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")\n'
+        cpu = 'register_cpu_ci(est_time=5, suite="base-a-test-cpu")\n'
+        other = 'register_cuda_ci(est_time=5, suite="base-a-test-1-gpu")\n'
+        for before, after, expected in (
+            (None, ppu, "true"),
+            (ppu, ppu + "value = 1\n", "true"),
+            (ppu, other, "true"),
+            (ppu, None, "true"),
+            (None, cpu, "true"),
+            (cpu, cpu + "value = 1\n", "true"),
+            (cpu, other, "true"),
+            (cpu, None, "true"),
+            (None, other + "# register_ppu_ci()\n", "false"),
+        ):
+            with (
+                self.subTest(before=before, after=after),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                subprocess.run(["git", "init", "-q", tmp], check=True)
+                path = Path(tmp) / "test/registered/unit/test_case.py"
+                path.parent.mkdir(parents=True)
+                revisions = []
+                for content in (before, after):
+                    if content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_text(content)
+                    subprocess.run(["git", "add", "-A"], cwd=tmp, check=True)
+                    subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            "user.name=Scope Test",
+                            "-c",
+                            "user.email=scope@example.com",
+                            "commit",
+                            "-qm",
+                            "fixture",
+                            "--allow-empty",
+                        ],
+                        cwd=tmp,
+                        check=True,
+                    )
+                    revisions.append(
+                        subprocess.check_output(
+                            ["git", "rev-parse", "HEAD"], cwd=tmp, text=True
+                        ).strip()
+                    )
+                output = Path(tmp) / "output"
+                subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", classify],
+                    cwd=tmp,
+                    env=dict(
+                        os.environ,
+                        BASE_SHA=revisions[0],
+                        HEAD_SHA=revisions[1],
+                        RUNNER_TEMP=tmp,
+                        GITHUB_OUTPUT=str(output),
+                    ),
+                    check=True,
+                )
+                self.assertEqual(output.read_text(), f"required={expected}\n")
 
     def test_missing_value_is_detected_on_its_own_event(self):
         for name, event, prop, required in (
