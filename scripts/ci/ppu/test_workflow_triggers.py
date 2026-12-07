@@ -161,9 +161,9 @@ class TestWorkflowTriggers(unittest.TestCase):
     def test_retargeting_runs_scope_but_metadata_edits_do_not_cancel_ci(self):
         workflow = self.workflows["pr"]
         scope = workflow["jobs"]["framework-scope"]
-        self.assertIn(
-            "github.event.action != 'edited' || github.event.changes.base", scope["if"]
-        )
+        base_edit = "github.event.action != 'edited' || github.event.changes.base"
+        self.assertIn(base_edit, scope["if"])
+        self.assertIn(base_edit, workflow["run-name"])
         group = workflow["concurrency"]["group"]
         self.assertIn(
             "github.event.action == 'edited' && !github.event.changes.base", group

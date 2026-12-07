@@ -140,7 +140,13 @@ function commandFixture() {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
       assert.equal(args.branch, pr.head.ref);
-      return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
+      return [
+        run,
+        {...run, id: 11},
+        {...run, id: 13, display_title: "PPU CI for PR #269"},
+        // A newer title/body edit on the same PR must not receive slash commands.
+        {...run, id: 14, display_title: "PR Test (PPU)", conclusion: "success"},
+      ];
     }
     if (route !== github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
     assert.equal(args.run_id, run.id);

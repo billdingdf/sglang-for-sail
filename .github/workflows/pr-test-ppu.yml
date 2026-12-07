@@ -1,6 +1,7 @@
 name: PR Test (PPU)
 run-name: >-
   ${{ github.event_name == 'pull_request_target' &&
+      (github.event.action != 'edited' || github.event.changes.base) &&
       (github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
        github.event.label.name == 'run-ci-ppu') &&
       format('PPU CI for PR #{0}', github.event.pull_request.number) || 'PR Test (PPU)' }}
