@@ -697,6 +697,47 @@ test("reject stale, missing and withdrawn approvals", async () => {
   }
 });
 
+test("scope pins the direct base or the release at the root of a stack", async () => {
+  const f = fixture("run-ci");
+  const eventPR = f.context.payload.pull_request;
+  eventPR.base.sha = other;
+  assert.deepEqual(await approved.resolvePrScope(f), {baseSha: other, requested: false});
+
+  // A docs-only child must include the parent's changes against the release.
+  eventPR.base.ref = f.pr.base.ref = "feature/parent";
+  f.pr.stack = {base: {ref: "release/v1.0.0"}};
+  assert.equal((await approved.resolvePrScope(f)).baseSha, v100Sha);
+  eventPR.stack = {base: {ref: "release/v1.0.0", sha: head}};
+  assert.equal((await approved.resolvePrScope(f)).baseSha, head);
+
+  f.pr.stack.base.ref = base;
+  await assert.rejects(approved.resolvePrScope(f), /pr_metadata_mismatch/);
+  delete eventPR.stack;
+  f.pr.stack = {};
+  await assert.rejects(approved.resolvePrScope(f), /unsupported_target_branch/);
+});
+
+test("retargeting re-evaluates the new base and rejects a stale event for the same head", async () => {
+  const f = fixture();
+  f.context.payload.action = "edited";
+  f.pr.base = {ref: "release/v1.0.0", sha: v100Sha};
+  await assert.rejects(approved.resolvePrScope(f), /pr_metadata_mismatch/);
+  f.context.payload.pull_request.base = structuredClone(f.pr.base);
+  assert.equal((await approved.resolvePrScope(f)).baseSha, v100Sha);
+});
+
+test("a live PPU label requests CI but still needs current, authorized approval", async () => {
+  const f = fixture();
+  f.context.payload.pull_request.base.sha = other;
+  f.context.payload.pull_request.labels = [];
+  assert.equal((await approved.resolvePrScope(f)).requested, true);
+  assert.equal(await approved(f), true);
+  f.timeline[0].actor.login = "contributor";
+  assert.equal(await approved(f), false);
+  f.pr.labels = [{name: "run-ci-ppu-nightly"}];
+  assert.equal((await approved.resolvePrScope(f)).requested, false);
+});
+
 test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked", async () => {
   for (const stackRoot of [base, "release/v1.0.0"]) {
     for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {

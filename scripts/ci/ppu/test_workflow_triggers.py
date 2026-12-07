@@ -44,7 +44,7 @@ class TestWorkflowTriggers(unittest.TestCase):
             )
         self.assertCountEqual(
             pr["pull_request_target"]["types"],
-            "opened synchronize reopened labeled unlabeled ready_for_review converted_to_draft".split(),
+            "opened synchronize reopened edited labeled unlabeled ready_for_review converted_to_draft".split(),
         )
         self.assertCountEqual(
             nightly["pull_request_target"]["types"],
@@ -158,11 +158,32 @@ class TestWorkflowTriggers(unittest.TestCase):
             },
         )
 
+    def test_retargeting_runs_scope_but_metadata_edits_do_not_cancel_ci(self):
+        workflow = self.workflows["pr"]
+        scope = workflow["jobs"]["framework-scope"]
+        self.assertIn(
+            "github.event.action != 'edited' || github.event.changes.base", scope["if"]
+        )
+        group = workflow["concurrency"]["group"]
+        self.assertIn(
+            "github.event.action == 'edited' && !github.event.changes.base", group
+        )
+        self.assertIn("format('ignored-event-{0}', github.run_id)", group)
+
     def test_default_ppu_workflow_skips_only_out_of_scope_prs(self):
         jobs = self.workflows["pr"]["jobs"]
+        scope = jobs["framework-scope"]
         gate = jobs["pr-gate"]
         finish = jobs["pr-test-ppu-finish"]
 
+        self.assertEqual(
+            scope["steps"][-1]["env"]["BASE_SHA"],
+            "${{ steps.target.outputs.base-sha }}",
+        )
+        self.assertEqual(
+            scope["outputs"]["required"],
+            "${{ steps.target.outputs.requested == 'true' || steps.scope.outputs.required == 'true' }}",
+        )
         self.assertEqual(gate["needs"], "framework-scope")
         self.assertEqual(gate["if"], "needs.framework-scope.outputs.required == 'true'")
         self.assertIn("needs.framework-scope.result == 'skipped'", finish["name"])
@@ -205,6 +226,10 @@ class TestWorkflowTriggers(unittest.TestCase):
                 "scripts/ci/ppu/ppu_pr_result.cjs",
                 "test/run_suite.py",
                 "python/sglang/test/ci/ci_register.py",
+                "python/sglang/test/test_utils.py",
+                "python/sglang/test/runners.py",
+                "python/sglang/test/kits/spec_server_kits.py",
+                "python/sglang/benchmark/serving.py",
                 "benchmark/bench_serving.py",
                 "python/sglang/kernels/jit/benchmark/bench_topk.py",
                 "python/sglang/multimodal_gen/benchmarks/benchmark_serving.py",
@@ -224,6 +249,7 @@ class TestWorkflowTriggers(unittest.TestCase):
                 [
                     "test/ppu/AUTHORING.md",
                     "scripts/ci/ppu/README.md",
+                    "python/sglang/test/README.md",
                     "docs/ppu/index.mdx",
                     "benchmark/README.md",
                     ".github/workflows/pr-title.yml",
@@ -315,6 +341,7 @@ class TestWorkflowTriggers(unittest.TestCase):
     def test_missing_value_is_detected_on_its_own_event(self):
         for name, event, prop, required in (
             ("pr", "pull_request_target", "types", "synchronize"),
+            ("pr", "pull_request_target", "types", "edited"),
             ("nightly", "pull_request_target", "types", "synchronize"),
             ("pr", "workflow_dispatch", "inputs", "run_legacy_sanity"),
         ):

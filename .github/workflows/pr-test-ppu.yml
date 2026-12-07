@@ -13,7 +13,7 @@ on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
     branches: ['release/v1.0.0', 'release/v0.5.23']
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       preflight_only:
@@ -67,9 +67,10 @@ concurrency:
   group: >-
     pr-test-ppu-dispatch-${{ inputs.legacy_call && 'reusable' || (inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' || 'recipe')) }}-${{
       (github.event_name == 'pull_request_target' &&
-       contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-       !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
-      format('ignored-label-{0}', github.run_id) ||
+       ((contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+         !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) ||
+        (github.event.action == 'edited' && !github.event.changes.base))) &&
+      format('ignored-event-{0}', github.run_id) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
   cancel-in-progress: true
@@ -82,25 +83,38 @@ jobs:
   framework-scope:
     if: >-
       github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      (github.event.action != 'edited' || github.event.changes.base) &&
       (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
        github.event.label.name == 'run-ci-ppu')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
     outputs:
-      required: ${{ steps.scope.outputs.required }}
+      required: ${{ steps.target.outputs.requested == 'true' || steps.scope.outputs.required == 'true' }}
     steps:
-      - name: Checkout the trusted base revision
+      - name: Checkout the trusted workflow revision
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          filter: blob:none
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
           persist-credentials: false
+      - name: Resolve the release base and check for an explicit PPU request
+        id: target
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const approval = require('./scripts/ci/ppu/ppu_approval.cjs');
+            const {baseSha, requested} = await approval.resolvePrScope({github, context});
+            core.setOutput('base-sha', baseSha);
+            core.setOutput('requested', requested);
       - name: Check the PR diff for framework changes
         id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.target.outputs.base-sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Compare the revisions for this run, including removed and renamed paths.
@@ -116,7 +130,7 @@ jobs:
               test/ppu/*|test/registered/ppu/*|scripts/ci/ppu/*|\
               benchmark/*|benchmarks/*|bench/*|benches/*|rust/sglang-bench/*|\
               */benchmark/*|*/benchmarks/*|*/bench/*|*/benches/*|\
-              test/run_suite.py|python/sglang/test/ci/*|\
+              test/run_suite.py|python/sglang/test/*|\
               .github/workflows/pr-test-ppu.yml|.github/workflows/pr-test-ppu-extra.yml|\
               .github/workflows/nightly-test-ppu.yml|.github/workflows/ppu-approval.yml|\
               .github/workflows/pr-test-cpu-unit.yml)
@@ -173,9 +187,7 @@ jobs:
 
   pr-gate:
     name: >-
-      ${{ (github.event_name == 'pull_request_target' && contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
-          'ignored-label-pr-gate' || 'pr-gate' }}
+      ${{ needs.framework-scope.result == 'skipped' && 'ignored-ppu-pr-gate' || 'pr-gate' }}
     needs: framework-scope
     if: needs.framework-scope.outputs.required == 'true'
     uses: ./.github/workflows/ppu-approval.yml

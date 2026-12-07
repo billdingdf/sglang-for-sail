@@ -106,7 +106,7 @@ async function trustedBranchHead(github, repo, branch, sha, perPage = 1) {
   return canWrite(github, repo, match.actor?.login);
 }
 
-async function approvedPullRequest(github, context, label, ref) {
+async function currentPullRequest(github, context, ref = "") {
   const eventPR = context.payload.pull_request;
   if (!eventPR || (ref && ref !== eventPR.head.sha)) return deny("invalid_pr_event");
   const {data: pr} = await github.rest.pulls.get({
@@ -121,8 +121,39 @@ async function approvedPullRequest(github, context, label, ref) {
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return deny("pr_metadata_mismatch");
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return deny("unsupported_target_branch");
+  return {pr, targetBranch};
+}
+
+function hasLabel(labels, name) {
+  return Array.isArray(labels) && labels.some(item => item.name === name);
+}
+
+async function resolvePrScope({github, context}) {
+  const current = await currentPullRequest(github, context);
+  if (!current.pr) throw new Error(`Cannot determine PPU scope: ${current.reason}`);
+  const {pr, targetBranch} = current;
+  const eventPR = context.payload.pull_request;
+  let baseSha = eventPR.base.sha;
+  if (pr.stack != null) {
+    // Some stack payloads identify the release base by ref alone. Pin that
+    // branch once so the diff includes runtime changes in parent PRs.
+    baseSha = eventPR.stack?.base?.sha;
+    if (!baseSha) {
+      const {data} = await github.rest.repos.getBranch({...context.repo, branch: targetBranch});
+      if (data.name !== targetBranch) throw new Error("PPU target branch changed");
+      baseSha = data.commit?.sha;
+    }
+  }
+  if (!isSha(baseSha)) throw new Error("Missing or invalid PPU base SHA");
+  if (!Array.isArray(pr.labels)) throw new Error("Missing PR labels");
+  return {baseSha, requested: hasLabel(pr.labels, "run-ci-ppu")};
+}
+
+async function approvedPullRequest(github, context, label, ref) {
+  const current = await currentPullRequest(github, context, ref);
+  if (!current.pr) return current;
+  const {pr, targetBranch} = current;
   if (pr.draft) return deny("draft_pr");
-  const hasLabel = (labels, name) => Array.isArray(labels) && labels.some(item => item.name === name);
   if (!hasLabel(pr.labels, label)) {
     return label === "run-ci-ppu" && hasLabel(pr.labels, "run-ci")
       ? deny("missing_label_has_run_ci")
@@ -274,5 +305,6 @@ async function ppuApproved(args) {
 
 ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
+ppuApproved.resolvePrScope = resolvePrScope;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;
