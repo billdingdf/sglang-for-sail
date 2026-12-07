@@ -176,6 +176,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         gate = jobs["pr-gate"]
         finish = jobs["pr-test-ppu-finish"]
 
+        self.assertGreaterEqual(int(scope["timeout-minutes"]), 10)
         self.assertEqual(
             scope["steps"][-1]["env"]["BASE_SHA"],
             "${{ steps.target.outputs.base-sha }}",
@@ -229,6 +230,8 @@ class TestWorkflowTriggers(unittest.TestCase):
                 "python/sglang/test/test_utils.py",
                 "python/sglang/test/runners.py",
                 "python/sglang/test/kits/spec_server_kits.py",
+                "sgl-model-gateway/src/main.rs",
+                "sgl-model-gateway/Cargo.toml",
                 "python/sglang/benchmark/serving.py",
                 "benchmark/bench_serving.py",
                 "python/sglang/kernels/jit/benchmark/bench_topk.py",
@@ -250,6 +253,7 @@ class TestWorkflowTriggers(unittest.TestCase):
                     "test/ppu/AUTHORING.md",
                     "scripts/ci/ppu/README.md",
                     "python/sglang/test/README.md",
+                    "sgl-model-gateway/README.md",
                     "docs/ppu/index.mdx",
                     "benchmark/README.md",
                     ".github/workflows/pr-title.yml",

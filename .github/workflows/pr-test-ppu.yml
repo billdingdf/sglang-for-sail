@@ -88,7 +88,8 @@ jobs:
       (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
        github.event.label.name == 'run-ci-ppu')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Allow time to fetch the release and PR history for the merge-base diff.
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -142,7 +143,8 @@ jobs:
               */test/*|*/tests/*) ;;
               docker/sgl-deep-gemm.Dockerfile|docker/sgl-deep-ep.Dockerfile|\
               docker/sgl-deep-ep-v25.Dockerfile|docker/sgl-flash-mla.Dockerfile|\
-              python/*|sgl-kernel/*|rust/*|sgl-router/*|proto/*|3rdparty/*|scripts/build_*.sh)
+              python/*|sgl-kernel/*|rust/*|sgl-router/*|sgl-model-gateway/*|\
+              proto/*|3rdparty/*|scripts/build_*.sh)
                 required=true
                 break
                 ;;
