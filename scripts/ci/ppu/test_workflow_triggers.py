@@ -215,6 +215,9 @@ class TestWorkflowTriggers(unittest.TestCase):
         cases.append(
             (["docs/index.md", "python/sglang/srt/managers/scheduler.py"], "true")
         )
+        cases.append(
+            (["test/registered/README.md", "test/registered/config.yaml"], "true")
+        )
         cases.extend(
             ([path], "true")
             for path in (
@@ -222,6 +225,12 @@ class TestWorkflowTriggers(unittest.TestCase):
                 "test/ppu/policy/models/deepseek-v4-flash.yaml",
                 "test/ppu/golden/accuracy_deepseek_v4_flash.json",
                 "test/registered/ppu/test_sail_attention_backends.py",
+                "test/registered/kernels/ops/moe/test_int8_kernel.py",
+                "test/registered/unit/mem_cache/unified_layout_golden.json",
+                "test/registered/unit/parser/inkling_tmlv0_golden.json",
+                "test/registered/unit/helpers.py",
+                "test/registered/amd/conftest.py",
+                "test/registered/npu/tests/data.bin",
                 "scripts/ci/ppu/recipe_select.py",
                 "scripts/ci/ppu/recipe_runner.py",
                 "scripts/ci/ppu/ppu_pr_result.cjs",
@@ -251,6 +260,11 @@ class TestWorkflowTriggers(unittest.TestCase):
             (
                 [
                     "test/ppu/AUTHORING.md",
+                    "test/registered/README.MD",
+                    "test/registered/unit/guide.mdx",
+                    "test/registered/ppu/notes.rst",
+                    "test/registered_other/helper.py",
+                    "test/manual/helper.py",
                     "scripts/ci/ppu/README.md",
                     "python/sglang/test/README.md",
                     "sgl-model-gateway/README.md",
@@ -276,71 +290,55 @@ class TestWorkflowTriggers(unittest.TestCase):
                 )
                 self.assertEqual(output.read_text(), f"required={expected}\n")
 
-    def test_framework_scope_reads_cpu_and_ppu_registrations_on_both_sides(self):
+    def test_registered_paths_include_deletions_and_both_sides_of_renames(self):
         scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
         classify = scope[scope.index("MERGE_BASE=") :]
-        ppu = 'register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")\n'
-        cpu = 'register_cpu_ci(est_time=5, suite="base-a-test-cpu")\n'
-        other = 'register_cuda_ci(est_time=5, suite="base-a-test-1-gpu")\n'
-        for before, after, expected in (
-            (None, ppu, "true"),
-            (ppu, ppu + "value = 1\n", "true"),
-            (ppu, other, "true"),
-            (ppu, None, "true"),
-            (None, cpu, "true"),
-            (cpu, cpu + "value = 1\n", "true"),
-            (cpu, other, "true"),
-            (cpu, None, "true"),
-            (None, other + "# register_ppu_ci()\n", "false"),
-        ):
-            with (
-                self.subTest(before=before, after=after),
-                tempfile.TemporaryDirectory() as tmp,
+        fixture = "test/registered/unit/expected.json"
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=tmp, check=True)
+
+            git("init", "-q")
+            git("config", "user.name", "Scope Test")
+            git("config", "user.email", "scope@example.com")
+            git("commit", "-qm", "empty base", "--allow-empty")
+            previous = None
+            # Each commit replaces the previous file, keeping rename contents intact.
+            for name, content, expected in (
+                (fixture, "{}", "true"),
+                (fixture, "[]", "true"),
+                ("test/manual/expected.json", "[]", "true"),
+                (fixture, "[]", "true"),
+                (None, None, "true"),
+                ("test/registered/README.md", "guide", "false"),
+                ("test/registered/guide.mdx", "guide", "false"),
             ):
-                subprocess.run(["git", "init", "-q", tmp], check=True)
-                path = Path(tmp) / "test/registered/unit/test_case.py"
-                path.parent.mkdir(parents=True)
-                revisions = []
-                for content in (before, after):
-                    if content is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        path.write_text(content)
-                    subprocess.run(["git", "add", "-A"], cwd=tmp, check=True)
+                if previous:
+                    git("rm", "-q", previous)
+                if name:
+                    path = Path(tmp) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content)
+                    git("add", name)
+                git("commit", "-qm", "fixture")
+                with self.subTest(before=previous, after=name):
+                    output = Path(tmp) / "output"
+                    output.write_text("")
                     subprocess.run(
-                        [
-                            "git",
-                            "-c",
-                            "user.name=Scope Test",
-                            "-c",
-                            "user.email=scope@example.com",
-                            "commit",
-                            "-qm",
-                            "fixture",
-                            "--allow-empty",
-                        ],
+                        ["bash", "-eo", "pipefail", "-c", classify],
                         cwd=tmp,
+                        env=dict(
+                            os.environ,
+                            BASE_SHA="HEAD^",
+                            HEAD_SHA="HEAD",
+                            RUNNER_TEMP=tmp,
+                            GITHUB_OUTPUT=str(output),
+                        ),
                         check=True,
                     )
-                    revisions.append(
-                        subprocess.check_output(
-                            ["git", "rev-parse", "HEAD"], cwd=tmp, text=True
-                        ).strip()
-                    )
-                output = Path(tmp) / "output"
-                subprocess.run(
-                    ["bash", "-eo", "pipefail", "-c", classify],
-                    cwd=tmp,
-                    env=dict(
-                        os.environ,
-                        BASE_SHA=revisions[0],
-                        HEAD_SHA=revisions[1],
-                        RUNNER_TEMP=tmp,
-                        GITHUB_OUTPUT=str(output),
-                    ),
-                    check=True,
-                )
-                self.assertEqual(output.read_text(), f"required={expected}\n")
+                    self.assertEqual(output.read_text(), f"required={expected}\n")
+                previous = name
 
     def test_missing_value_is_detected_on_its_own_event(self):
         for name, event, prop, required in (

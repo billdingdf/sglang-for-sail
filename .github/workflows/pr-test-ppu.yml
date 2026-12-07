@@ -113,7 +113,7 @@ jobs:
             const {baseSha, requested} = await approval.resolvePrScope({github, context});
             core.setOutput('base-sha', baseSha);
             core.setOutput('requested', requested);
-      - name: Check the PR diff for framework changes
+      - name: Check the PR diff for changes that require PPU
         id: scope
         env:
           BASE_SHA: ${{ steps.target.outputs.base-sha }}
@@ -124,12 +124,11 @@ jobs:
           MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           git diff --name-only --no-renames -z "$MERGE_BASE" "$HEAD_SHA" > "$RUNNER_TEMP/ppu-changed-paths"
           required=false
-          registered_tests=()
           while IFS= read -r -d '' path; do
             case "$path" in
               *.[mM][dD]|*.mdx|*.rst) ;;
-              # PPU inputs and benchmarks take precedence over generic test exclusions.
-              test/ppu/*|test/registered/ppu/*|scripts/ci/ppu/*|\
+              # Registered suites can share helpers and data across hardware backends.
+              test/ppu/*|test/registered/*|scripts/ci/ppu/*|\
               benchmark/*|benchmarks/*|bench/*|benches/*|rust/sglang-bench/*|\
               */benchmark/*|*/benchmarks/*|*/bench/*|*/benches/*|\
               test/run_suite.py|python/sglang/test/*|\
@@ -139,7 +138,6 @@ jobs:
                 required=true
                 break
                 ;;
-              test/registered/*.py) registered_tests+=("$path") ;;
               */test/*|*/tests/*) ;;
               docker/sgl-deep-gemm.Dockerfile|docker/sgl-deep-ep.Dockerfile|\
               docker/sgl-deep-ep-v25.Dockerfile|docker/sgl-flash-mla.Dockerfile|\
@@ -150,42 +148,6 @@ jobs:
                 ;;
             esac
           done < "$RUNNER_TEMP/ppu-changed-paths"
-          if [[ "$required" == false && ${#registered_tests[@]} -gt 0 ]]; then
-            required=$(python3 - "$MERGE_BASE" "$HEAD_SHA" "${registered_tests[@]}" <<'PY'
-          import ast
-          import subprocess
-          import sys
-
-          base, head, *paths = sys.argv[1:]
-          registers = {"register_cpu_ci", "register_ppu_ci"}
-          required = False
-          for path in paths:
-              for revision in (base, head):
-                  entry = subprocess.check_output(
-                      ["git", "ls-tree", "--full-tree", "-z", revision, "--", path]
-                  )
-                  if not entry:
-                      continue  # Added or deleted on this side of the diff.
-                  metadata, _ = entry.split(b"\t", 1)
-                  _, kind, oid = metadata.split()
-                  if kind != b"blob":
-                      continue
-                  source = subprocess.check_output(["git", "cat-file", "blob", oid])
-                  # Match the suite collector's top-level registration calls.
-                  for stmt in ast.parse(source, filename=path).body:
-                      if (
-                          isinstance(stmt, ast.Expr)
-                          and isinstance(stmt.value, ast.Call)
-                          and isinstance(stmt.value.func, ast.Name)
-                          and stmt.value.func.id in registers
-                      ):
-                          required = True
-              if required:
-                  break
-          print(str(required).lower())
-          PY
-            )
-          fi
           echo "required=$required" >> "$GITHUB_OUTPUT"
 
   pr-gate:
@@ -274,7 +236,7 @@ jobs:
       - name: Require a successful framework scope check
         if: needs.framework-scope.result != 'success'
         run: |
-          echo '::error::Could not determine whether the PR changes framework runtime code.'
+          echo '::error::Could not determine whether the PR requires PPU tests.'
           exit 1
       - uses: actions/checkout@v4
         with:
