@@ -170,7 +170,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         self.assertIn("format('ignored-event-{0}', github.run_id)", group)
 
-    def test_default_ppu_workflow_skips_only_out_of_scope_prs(self):
+    def test_exempt_pr_runs_the_named_finish_without_approval_or_checkout(self):
         jobs = self.workflows["pr"]["jobs"]
         scope = jobs["framework-scope"]
         gate = jobs["pr-gate"]
@@ -182,22 +182,102 @@ class TestWorkflowTriggers(unittest.TestCase):
             "${{ steps.target.outputs.base-sha }}",
         )
         self.assertEqual(
-            scope["outputs"]["required"],
-            "${{ steps.target.outputs.requested == 'true' || steps.scope.outputs.required == 'true' }}",
+            scope["steps"][-1]["env"]["REQUESTED"],
+            "${{ steps.target.outputs.requested }}",
+        )
+        self.assertEqual(
+            scope["outputs"]["required"], "${{ steps.scope.outputs.required }}"
         )
         self.assertEqual(gate["needs"], "framework-scope")
-        self.assertEqual(gate["if"], "needs.framework-scope.outputs.required == 'true'")
-        self.assertIn("needs.framework-scope.result == 'skipped'", finish["name"])
-        self.assertIn("needs.framework-scope.outputs.required == 'true'", finish["if"])
-        for result in ("failure", "cancelled"):
-            self.assertIn(f"needs.framework-scope.result == '{result}'", finish["if"])
+        required = "needs.framework-scope.outputs.required == 'true'"
+        self.assertEqual(gate["if"], required)
         self.assertEqual(
-            finish["steps"][0]["if"], "needs.framework-scope.result != 'success'"
+            finish["if"], "always() && needs.framework-scope.result != 'skipped'"
         )
+        self.assertEqual(
+            " ".join(finish["name"].split()),
+            "${{ needs.framework-scope.result == 'skipped' && 'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}",
+        )
+        validate, checkout, verify = finish["steps"]
+        self.assertNotIn("if", validate)
+        self.assertEqual(checkout["if"], required)
+        self.assertEqual(verify["if"], required)
+        self.assertIn("ppu_pr_result.cjs", verify["with"]["script"])
+
+    def test_finish_requires_a_valid_scope_decision(self):
+        finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]
+        validate = finish["steps"][0]
+        self.assertEqual(
+            validate["env"]["SCOPE_RESULT"], "${{ needs.framework-scope.result }}"
+        )
+        self.assertEqual(
+            validate["env"]["PPU_REQUIRED"],
+            "${{ needs.framework-scope.outputs.required }}",
+        )
+        for result in ("success", "failure", "cancelled", ""):
+            for required in ("true", "false", "", "unknown"):
+                with (
+                    self.subTest(result=result, required=required),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    summary = Path(tmp) / "summary"
+                    proc = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", validate["run"]],
+                        env=dict(
+                            os.environ,
+                            SCOPE_RESULT=result,
+                            PPU_REQUIRED=required,
+                            GITHUB_STEP_SUMMARY=str(summary),
+                        ),
+                        capture_output=True,
+                        text=True,
+                    )
+                    valid = result == "success" and required in ("true", "false")
+                    self.assertEqual(proc.returncode == 0, valid, proc)
+                    exempt = valid and required == "false"
+                    self.assertEqual(summary.exists(), exempt)
+                    if exempt:
+                        self.assertIn(
+                            "No changed path requires PPU tests", summary.read_text()
+                        )
+
+    def check_scope(self, paths, requested, expected):
+        scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
+        classify = scope[scope.index('case "$REQUESTED"') :]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "ppu-changed-paths").write_bytes(
+                b"".join(path.encode() + b"\0" for path in paths)
+            )
+            output = Path(tmp) / "output"
+            proc = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", classify],
+                env=dict(
+                    os.environ,
+                    RUNNER_TEMP=tmp,
+                    GITHUB_OUTPUT=str(output),
+                    REQUESTED=requested,
+                ),
+                capture_output=True,
+                text=True,
+            )
+            if expected is None:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(output.exists())
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(output.read_text(), f"required={expected}\n")
+
+    def test_docs_only_pr_honors_label_and_rejects_unknown_label_state(self):
+        for requested, expected in (
+            ("true", "true"),
+            ("false", "false"),
+            ("", None),
+            ("unknown", None),
+        ):
+            with self.subTest(requested=requested):
+                self.check_scope(["README.md"], requested, expected)
 
     def test_framework_scope_classifies_runtime_and_ppu_ci_inputs(self):
-        scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
-        classify = scope[scope.index("required=false") :]
         helpers = [
             "python/sglang/kernels/aot/python/sgl_kernel/test_utils.py",
             "python/sglang/srt/mem_cache/storage/tensorcast_store/test_tensorcast_host_allocator.py",
@@ -278,17 +358,8 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
 
         for paths, expected in cases:
-            with self.subTest(paths=paths), tempfile.TemporaryDirectory() as tmp:
-                (Path(tmp) / "ppu-changed-paths").write_bytes(
-                    b"".join(path.encode() + b"\0" for path in paths)
-                )
-                output = Path(tmp) / "output"
-                subprocess.run(
-                    ["bash", "-e", "-c", classify],
-                    env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output)),
-                    check=True,
-                )
-                self.assertEqual(output.read_text(), f"required={expected}\n")
+            with self.subTest(paths=paths):
+                self.check_scope(paths, "false", expected)
 
     def test_registered_paths_include_deletions_and_both_sides_of_renames(self):
         scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
@@ -332,6 +403,7 @@ class TestWorkflowTriggers(unittest.TestCase):
                             os.environ,
                             BASE_SHA="HEAD^",
                             HEAD_SHA="HEAD",
+                            REQUESTED="false",
                             RUNNER_TEMP=tmp,
                             GITHUB_OUTPUT=str(output),
                         ),

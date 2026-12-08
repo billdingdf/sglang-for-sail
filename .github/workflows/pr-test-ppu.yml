@@ -94,7 +94,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      required: ${{ steps.target.outputs.requested == 'true' || steps.scope.outputs.required == 'true' }}
+      required: ${{ steps.scope.outputs.required }}
     steps:
       - name: Checkout the trusted workflow revision
         uses: actions/checkout@v4
@@ -118,12 +118,17 @@ jobs:
         env:
           BASE_SHA: ${{ steps.target.outputs.base-sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REQUESTED: ${{ steps.target.outputs.requested }}
         run: |
           # Compare the revisions for this run, including removed and renamed paths.
           git fetch --unshallow --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
           MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           git diff --name-only --no-renames -z "$MERGE_BASE" "$HEAD_SHA" > "$RUNNER_TEMP/ppu-changed-paths"
-          required=false
+          # A missing label decision must never turn into an exemption.
+          case "$REQUESTED" in
+            true|false) required="$REQUESTED" ;;
+            *) echo '::error::Missing or invalid PPU request flag.'; exit 1 ;;
+          esac
           while IFS= read -r -d '' path; do
             case "$path" in
               *.[mM][dD]|*.mdx|*.rst) ;;
@@ -223,28 +228,41 @@ jobs:
           exit 1
 
   pr-test-ppu-finish:
+    # A skipped job can publish the unevaluated name expression. Run the
+    # required check even for an exempt diff, and isolate ignored events.
     name: >-
       ${{ needs.framework-scope.result == 'skipped' &&
           'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}
     needs: [framework-scope, pr-gate, release-v0523, release-v100]
-    if: >-
-      always() && (needs.framework-scope.result == 'failure' ||
-      needs.framework-scope.result == 'cancelled' ||
-      needs.framework-scope.outputs.required == 'true')
+    if: always() && needs.framework-scope.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
-      - name: Require a successful framework scope check
-        if: needs.framework-scope.result != 'success'
+      - name: Validate the PPU scope decision
+        env:
+          SCOPE_RESULT: ${{ needs.framework-scope.result }}
+          PPU_REQUIRED: ${{ needs.framework-scope.outputs.required }}
         run: |
-          echo '::error::Could not determine whether the PR requires PPU tests.'
-          exit 1
+          case "$SCOPE_RESULT/$PPU_REQUIRED" in
+            success/false)
+              echo 'No changed path requires PPU tests and no PPU run was requested.' | tee -a "$GITHUB_STEP_SUMMARY"
+              ;;
+            success/true)
+              echo 'PPU tests are required. Checking approval and execution results.'
+              ;;
+            *)
+              echo '::error::Could not determine whether the PR requires PPU tests.'
+              exit 1
+              ;;
+          esac
       - uses: actions/checkout@v4
+        if: needs.framework-scope.outputs.required == 'true'
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           sparse-checkout: scripts/ci/ppu
           persist-credentials: false
       - name: Require Fast Sanity results for the approved PR head
+        if: needs.framework-scope.outputs.required == 'true'
         uses: actions/github-script@v8
         env:
           PPU_NEEDS: ${{ toJSON(needs) }}
