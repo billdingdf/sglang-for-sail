@@ -110,7 +110,6 @@ from sglang.srt.models.qwen4_exp_ple_table import (
 )
 from sglang.srt.runtime_context import (
     get_forward,
-    get_memory,
     get_model,
     get_parallel,
     linear_attn_parallel_group,

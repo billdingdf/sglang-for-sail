@@ -19,8 +19,6 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_conv_window,
     gdn_track_ssm_state,
 )
-from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.environ import envs

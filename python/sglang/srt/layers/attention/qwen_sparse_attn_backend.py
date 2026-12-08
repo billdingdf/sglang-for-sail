@@ -64,7 +64,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec, get_stream
 from sglang.srt.utils import is_hip, is_npu, is_sm100_supported, is_sm120
-from sglang.srt.utils.device import is_sail
+from sglang.srt.utils.device import is_gfx95_supported, is_sail
 from sglang.srt.utils.log_utils import print_warning_once
 
 logger = logging.getLogger(__name__)
@@ -1727,6 +1727,128 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.to(dtype)
         return fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
 
+    def _fa3_qsa_supported(
+        self, q, layer, k_buffer, v_buffer, *, compact_slots: bool = False
+    ) -> bool:
+        """Shape/capability gate for the SAIL FA3 QSA sparse-attention path."""
+        if not envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get():
+            return False
+        if not is_sail():
+            return False
+        if compact_slots:
+            from sglang.kernels.ops.attention.qsa_flashattn import (
+                qsa_flashattn_supported,
+            )
+
+            if not qsa_flashattn_supported(q, k_buffer, v_buffer):
+                print_warning_once(
+                    "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN has an unsupported "
+                    "QSA dtype, head mapping or page layout; falling back."
+                )
+                return False
+        elif (
+            q.dtype not in (torch.bfloat16, torch.float16)
+            or k_buffer.dtype != q.dtype
+            or v_buffer.dtype != q.dtype
+        ):
+            print_warning_once(
+                "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN requires matching BF16/FP16 "
+                "Q/K/V; falling back for quantized or mismatched KV caches."
+            )
+            return False
+        if (
+            layer.head_dim != 256
+            or k_buffer.shape[-1] != 256
+            or v_buffer.shape[-1] != 256
+        ):
+            print_warning_once(
+                "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN requires head dim 256 (QSA "
+                f"instantiation), got head_dim={layer.head_dim}, "
+                f"k={k_buffer.shape[-1]}, v={v_buffer.shape[-1]}; falling back."
+            )
+            return False
+        num_kv_heads = k_buffer.shape[1]
+        group = layer.tp_q_head_num // max(num_kv_heads, 1)
+        if num_kv_heads <= 0 or layer.tp_q_head_num % num_kv_heads != 0 or group > 32:
+            print_warning_once(
+                "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN supports at most 32 query "
+                f"heads per KV head, got {layer.tp_q_head_num}/{num_kv_heads}; "
+                "falling back."
+            )
+            return False
+        if _resolve_ppu_fa3_qsa_with_kvcache() is None:
+            print_warning_once(
+                "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN requires a QSA-enabled "
+                "flash_attn_interface build (FLASH_ATTENTION_ENABLE_QSA); "
+                "falling back."
+            )
+            return False
+        return True
+
+    def _forward_fa3_qsa_sparse(
+        self,
+        q: torch.Tensor,
+        k_buffer: torch.Tensor,
+        v_buffer: torch.Tensor,
+        layer,
+        metadata: QwenSparseAttnMetadata,
+        topk_indices: torch.Tensor,
+        cu_seqlens_q: Optional[torch.Tensor] = None,
+        max_seqlen_q: int = 1,
+        *,
+        row_to_batch: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
+
+        Entries are physical KV-pool slots (the kernel reads one pool token
+        per entry and skips negative padding itself), so the K/V buffers are
+        presented with page size 1.  cache_seqlens carries the full per-request
+        length: the causal column bound then never cuts a front-packed valid
+        entry (the indexer's selection is causal by construction), for both
+        one-row decode and multi-row extend batches. With an explicit
+        row-to-request mapping, compact each query's slots independently.
+        """
+        flash_attn_with_kvcache = _resolve_ppu_fa3_qsa_with_kvcache()
+        rows = topk_indices.shape[0]
+        num_heads = q.shape[1]
+        if rows == 0:
+            return q.new_zeros((0, num_heads * q.shape[-1]))
+        if row_to_batch is not None:
+            from sglang.kernels.ops.attention.qsa_flashattn import sparse_qsa_flashattn
+
+            return sparse_qsa_flashattn(
+                q,
+                k_buffer,
+                v_buffer,
+                topk_indices,
+                layer.scaling,
+                req_to_token=self.req_to_token,
+                row_to_batch=row_to_batch,
+                req_indices=metadata.row_req_pool_indices,
+                seq_lens=metadata.sequence_lengths,
+                flash_attn_with_kvcache=flash_attn_with_kvcache,
+            ).reshape(rows, -1)
+        # Logical token indices -> physical pool slots, one row per query row.
+        # Eager metadata owns the slot table; graph replay owns a persistent
+        # request-pool mapping instead. Reuse both paths' row-length mask.
+        slots = self._logical_to_physical(topk_indices, metadata).contiguous()
+        total_slots, num_kv_heads, head_dim = k_buffer.shape
+        output = flash_attn_with_kvcache(
+            q=q.contiguous(),
+            k_cache=k_buffer.view(total_slots, 1, num_kv_heads, head_dim),
+            v_cache=v_buffer.view(total_slots, 1, num_kv_heads, head_dim),
+            cache_seqlens=metadata.sequence_lengths,
+            page_table=slots.unsqueeze(1),
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            softmax_scale=layer.scaling,
+            causal=True,
+            num_splits=0,
+            pack_gqa=True,
+            qsa_allow_aiu=False,
+        )
+        return output.reshape(rows, -1)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2203,11 +2325,20 @@ class QwenSparseAttnBackend(AttentionBackend):
                 scratch_rows, num_kv_heads, head_dim // 2, torch.uint8, device, in_graph
             )
             packed_k_scales, packed_v_scales = self._get_fa2_scratch(
-                scratch_rows, num_kv_heads, head_dim // 16, torch.uint8, device, in_graph
+                scratch_rows,
+                num_kv_heads,
+                head_dim // 16,
+                torch.uint8,
+                device,
+                in_graph,
             )
         else:
             packed_k, packed_v = self._get_fa2_scratch(
-                scratch_rows, num_kv_heads, head_dim, packed_dtype, device,
+                scratch_rows,
+                num_kv_heads,
+                head_dim,
+                packed_dtype,
+                device,
                 in_graph=metadata.is_cuda_graph,
             )
         if native_fp4:
