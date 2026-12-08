@@ -238,179 +238,9 @@ class TestWorkflowTriggers(unittest.TestCase):
                     self.assertEqual(summary.exists(), exempt)
                     if exempt:
                         self.assertIn(
-                            "No changed path requires PPU tests", summary.read_text()
+                            "Only allowlisted documentation changed",
+                            summary.read_text(),
                         )
-
-    def check_scope(self, paths, requested, expected):
-        scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
-        classify = scope[scope.index('case "$REQUESTED"') :]
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "ppu-changed-paths").write_bytes(
-                b"".join(path.encode() + b"\0" for path in paths)
-            )
-            output = Path(tmp) / "output"
-            proc = subprocess.run(
-                ["bash", "-eo", "pipefail", "-c", classify],
-                env=dict(
-                    os.environ,
-                    RUNNER_TEMP=tmp,
-                    GITHUB_OUTPUT=str(output),
-                    REQUESTED=requested,
-                ),
-                capture_output=True,
-                text=True,
-            )
-            if expected is None:
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertFalse(output.exists())
-            else:
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(output.read_text(), f"required={expected}\n")
-
-    def test_docs_only_pr_honors_label_and_rejects_unknown_label_state(self):
-        for requested, expected in (
-            ("true", "true"),
-            ("false", "false"),
-            ("", None),
-            ("unknown", None),
-        ):
-            with self.subTest(requested=requested):
-                self.check_scope(["README.md"], requested, expected)
-
-    def test_framework_scope_classifies_runtime_and_ppu_ci_inputs(self):
-        helpers = [
-            "python/sglang/kernels/aot/python/sgl_kernel/test_utils.py",
-            "python/sglang/srt/mem_cache/storage/tensorcast_store/test_tensorcast_host_allocator.py",
-            "python/sglang/srt/utils/bench_utils.py",
-            "rust/sglang-server/src/api_server/handlers/test_utils.rs",
-            "rust/sglang-server/src/api_server/http/openai/test_utils.rs",
-        ]
-        dockerfiles = [
-            "docker/sgl-deep-gemm.Dockerfile",
-            "docker/sgl-deep-ep.Dockerfile",
-            "docker/sgl-deep-ep-v25.Dockerfile",
-            "docker/sgl-flash-mla.Dockerfile",
-        ]
-        cases = [([path], "true") for path in helpers + dockerfiles]
-        cases.append(
-            (["docs/index.md", "python/sglang/srt/managers/scheduler.py"], "true")
-        )
-        cases.append(
-            (["test/registered/README.md", "test/registered/config.yaml"], "true")
-        )
-        cases.extend(
-            ([path], "true")
-            for path in (
-                "test/ppu/e2e/test_ppu_fast_sanity.py",
-                "test/ppu/policy/models/deepseek-v4-flash.yaml",
-                "test/ppu/golden/accuracy_deepseek_v4_flash.json",
-                "test/registered/ppu/test_sail_attention_backends.py",
-                "test/registered/kernels/ops/moe/test_int8_kernel.py",
-                "test/registered/unit/mem_cache/unified_layout_golden.json",
-                "test/registered/unit/parser/inkling_tmlv0_golden.json",
-                "test/registered/unit/helpers.py",
-                "test/registered/amd/conftest.py",
-                "test/registered/npu/tests/data.bin",
-                "scripts/ci/ppu/recipe_select.py",
-                "scripts/ci/ppu/recipe_runner.py",
-                "scripts/ci/ppu/ppu_pr_result.cjs",
-                "test/run_suite.py",
-                "python/sglang/test/ci/ci_register.py",
-                "python/sglang/test/test_utils.py",
-                "python/sglang/test/runners.py",
-                "python/sglang/test/kits/spec_server_kits.py",
-                "sgl-model-gateway/src/main.rs",
-                "sgl-model-gateway/Cargo.toml",
-                "python/sglang/benchmark/serving.py",
-                "benchmark/bench_serving.py",
-                "python/sglang/kernels/jit/benchmark/bench_topk.py",
-                "python/sglang/multimodal_gen/benchmarks/benchmark_serving.py",
-                "rust/sglang-mm/bench/main.rs",
-                "sgl-router/benches/router.rs",
-                "rust/sglang-bench/src/main.rs",
-                "test/registered/benchmarks/bench_sampler.py",
-                ".github/workflows/pr-test-ppu.yml",
-                ".github/workflows/pr-test-ppu-extra.yml",
-                ".github/workflows/nightly-test-ppu.yml",
-                ".github/workflows/ppu-approval.yml",
-                ".github/workflows/pr-test-cpu-unit.yml",
-            )
-        )
-        cases.append(
-            (
-                [
-                    "test/ppu/AUTHORING.md",
-                    "test/registered/README.MD",
-                    "test/registered/unit/guide.mdx",
-                    "test/registered/ppu/notes.rst",
-                    "test/registered_other/helper.py",
-                    "test/manual/helper.py",
-                    "scripts/ci/ppu/README.md",
-                    "python/sglang/test/README.md",
-                    "sgl-model-gateway/README.md",
-                    "docs/ppu/index.mdx",
-                    "benchmark/README.md",
-                    ".github/workflows/pr-title.yml",
-                    "scripts/ci/utils/unrelated_ci.py",
-                ],
-                "false",
-            )
-        )
-
-        for paths, expected in cases:
-            with self.subTest(paths=paths):
-                self.check_scope(paths, "false", expected)
-
-    def test_registered_paths_include_deletions_and_both_sides_of_renames(self):
-        scope = self.workflows["pr"]["jobs"]["framework-scope"]["steps"][-1]["run"]
-        classify = scope[scope.index("MERGE_BASE=") :]
-        fixture = "test/registered/unit/expected.json"
-        with tempfile.TemporaryDirectory() as tmp:
-
-            def git(*args):
-                subprocess.run(["git", *args], cwd=tmp, check=True)
-
-            git("init", "-q")
-            git("config", "user.name", "Scope Test")
-            git("config", "user.email", "scope@example.com")
-            git("commit", "-qm", "empty base", "--allow-empty")
-            previous = None
-            # Each commit replaces the previous file, keeping rename contents intact.
-            for name, content, expected in (
-                (fixture, "{}", "true"),
-                (fixture, "[]", "true"),
-                ("test/manual/expected.json", "[]", "true"),
-                (fixture, "[]", "true"),
-                (None, None, "true"),
-                ("test/registered/README.md", "guide", "false"),
-                ("test/registered/guide.mdx", "guide", "false"),
-            ):
-                if previous:
-                    git("rm", "-q", previous)
-                if name:
-                    path = Path(tmp) / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(content)
-                    git("add", name)
-                git("commit", "-qm", "fixture")
-                with self.subTest(before=previous, after=name):
-                    output = Path(tmp) / "output"
-                    output.write_text("")
-                    subprocess.run(
-                        ["bash", "-eo", "pipefail", "-c", classify],
-                        cwd=tmp,
-                        env=dict(
-                            os.environ,
-                            BASE_SHA="HEAD^",
-                            HEAD_SHA="HEAD",
-                            REQUESTED="false",
-                            RUNNER_TEMP=tmp,
-                            GITHUB_OUTPUT=str(output),
-                        ),
-                        check=True,
-                    )
-                    self.assertEqual(output.read_text(), f"required={expected}\n")
-                previous = name
 
     def test_missing_value_is_detected_on_its_own_event(self):
         for name, event, prop, required in (
@@ -440,6 +270,134 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             yaml.load(compact + "  pull_request_target: {}\n", Loader=WorkflowLoader)
+
+
+class TestDocumentationScope(unittest.TestCase):
+    """Run the dispatcher's classifier on actual Git diffs."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = ROOT / ".github/workflows/pr-test-ppu.yml"
+        jobs = yaml.load(path.read_text(), Loader=WorkflowLoader)["jobs"]
+        script = jobs["framework-scope"]["steps"][-1]["run"]
+        cls.classify = script[script.index("MERGE_BASE=") :]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Scope Test")
+        self.git("config", "user.email", "scope@example.com")
+        self.git("config", "core.filemode", "true")
+        self.git("commit", "-qm", "empty base", "--allow-empty")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, check=True)
+
+    def commit(self, files):
+        for name, content in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if content is None:
+                path.unlink()
+            else:
+                path.write_bytes(content)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fixture", "--allow-empty")
+
+    def check_scope(self, expected, requested="false", base="HEAD^"):
+        output = self.root / "output"
+        output.write_text("")
+        proc = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", self.classify],
+            cwd=self.repo,
+            env=dict(
+                os.environ,
+                BASE_SHA=base,
+                HEAD_SHA="HEAD",
+                REQUESTED=requested,
+                RUNNER_TEMP=str(self.root),
+                GITHUB_OUTPUT=str(output),
+            ),
+            capture_output=True,
+            text=True,
+        )
+        if expected is None:
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(output.read_text(), "")
+        else:
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(output.read_text(), f"required={expected}\n")
+
+    def test_only_text_documentation_can_skip(self):
+        self.commit(
+            {
+                "README.MD": b"intro",
+                "docs/user guide.MdX": b"guide",
+                "test/registered/notes\nwith newline.RST": b"notes",
+            }
+        )
+        self.check_scope("false")
+        self.check_scope("true", requested="true")
+        self.check_scope(None, requested="")
+        self.check_scope(None, requested="invalid")
+        self.check_scope(None, base="missing-base")
+        self.commit({"README.MD": b"updated"})
+        self.check_scope("false")
+        self.commit({"README.MD": None})
+        self.check_scope("false")
+        self.check_scope("true", base="HEAD")  # Empty diff.
+
+    def test_any_other_path_requires_ppu(self):
+        for path in (
+            ".github/workflows/lint.yml",
+            ".github/workflows/pr-title.yml",
+            "scripts/ci/utils/unrelated_ci.py",
+            "test/manual/helper.py",
+            "test/registered/unit/fixture.json",
+            "test/ppu/policy/model.yaml",
+            "python/sglang/srt/managers/scheduler.py",
+            "benchmark/bench_serving.py",
+            "docs/image.png",
+            "docs/guide.md.py",
+            "docs/notes.txt",
+            "CMakeLists.txt",
+            "requirements.txt",
+            "new-directory/unknown",
+        ):
+            with self.subTest(path=path):
+                self.commit({path: b"content"})
+                self.check_scope("true")
+        self.commit({"README.md": b"intro", "tools/new.sh": b"script"})
+        self.check_scope("true")
+
+    def test_both_sides_of_renames_and_deletions_count(self):
+        self.commit({"guide.md": b"content"})
+        self.commit({"guide.md": None, "guide.rst": b"content"})
+        self.check_scope("false")
+        self.commit({"guide.rst": None, "tool.py": b"content"})
+        self.check_scope("true")
+        self.commit({"tool.py": None, "guide.md": b"content"})
+        self.check_scope("true")
+        self.commit({"tool.py": b"code"})
+        self.commit({"tool.py": None})
+        self.check_scope("true")
+
+    def test_document_suffix_cannot_exempt_binary_or_special_files(self):
+        self.commit({"image.md": b"binary\0data"})
+        self.check_scope("true")
+        self.commit({"image.md": None})
+        self.check_scope("true")
+        (self.repo / "link.md").symlink_to("target")
+        self.commit({})
+        self.check_scope("true")
+        self.commit({"script.md": b"#!/bin/sh\n"})
+        (self.repo / "script.md").chmod(0o755)
+        self.commit({})
+        self.check_scope("true")
 
 
 if __name__ == "__main__":

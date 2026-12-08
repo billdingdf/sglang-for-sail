@@ -113,7 +113,7 @@ jobs:
             const {baseSha, requested} = await approval.resolvePrScope({github, context});
             core.setOutput('base-sha', baseSha);
             core.setOutput('requested', requested);
-      - name: Check the PR diff for changes that require PPU
+      - name: Check whether the PR changes only documentation
         id: scope
         env:
           BASE_SHA: ${{ steps.target.outputs.base-sha }}
@@ -123,36 +123,38 @@ jobs:
           # Compare the revisions for this run, including removed and renamed paths.
           git fetch --unshallow --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
           MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          git diff --name-only --no-renames -z "$MERGE_BASE" "$HEAD_SHA" > "$RUNNER_TEMP/ppu-changed-paths"
-          # A missing label decision must never turn into an exemption.
           case "$REQUESTED" in
-            true|false) required="$REQUESTED" ;;
+            true|false) ;;
             *) echo '::error::Missing or invalid PPU request flag.'; exit 1 ;;
           esac
-          while IFS= read -r -d '' path; do
-            case "$path" in
-              *.[mM][dD]|*.mdx|*.rst) ;;
-              # Registered suites can share helpers and data across hardware backends.
-              test/ppu/*|test/registered/*|scripts/ci/ppu/*|\
-              benchmark/*|benchmarks/*|bench/*|benches/*|rust/sglang-bench/*|\
-              */benchmark/*|*/benchmarks/*|*/bench/*|*/benches/*|\
-              test/run_suite.py|python/sglang/test/*|\
-              .github/workflows/pr-test-ppu.yml|.github/workflows/pr-test-ppu-extra.yml|\
-              .github/workflows/nightly-test-ppu.yml|.github/workflows/ppu-approval.yml|\
-              .github/workflows/pr-test-cpu-unit.yml)
-                required=true
-                break
-                ;;
-              */test/*|*/tests/*) ;;
-              docker/sgl-deep-gemm.Dockerfile|docker/sgl-deep-ep.Dockerfile|\
-              docker/sgl-deep-ep-v25.Dockerfile|docker/sgl-flash-mla.Dockerfile|\
-              python/*|sgl-kernel/*|rust/*|sgl-router/*|sgl-model-gateway/*|\
-              proto/*|3rdparty/*|scripts/build_*.sh)
-                required=true
-                break
-                ;;
-            esac
-          done < "$RUNNER_TEMP/ppu-changed-paths"
+
+          # Default to testing. With rename detection off, both paths must qualify.
+          required=true
+          diff_args=(--no-renames --ignore-submodules=none --no-ext-diff --no-textconv "$MERGE_BASE" "$HEAD_SHA" --)
+          changes="$RUNNER_TEMP/ppu-changes"
+          git diff --raw -z "${diff_args[@]}" > "$changes"
+          if [[ "$REQUESTED" == false && -s "$changes" ]]; then
+            docs_only=true
+            shopt -s nocasematch
+            while IFS= read -r -d '' entry; do
+              IFS= read -r -d '' path || exit 1
+              # Only additions, edits and deletions of regular, non-executable files.
+              case "$entry" in
+                ':000000 100644 '*|':100644 100644 '*|':100644 000000 '*) ;;
+                *) docs_only=false; break ;;
+              esac
+              case "$path" in
+                *.md|*.mdx|*.rst) ;;
+                *) docs_only=false; break ;;
+              esac
+            done < "$changes"
+
+            # Fetch blob contents only for candidate docs. Git reports "-" for binary files.
+            if [[ "$docs_only" == true ]]; then
+              required=$(git diff --numstat "${diff_args[@]}" |
+                awk '$1 == "-" { binary = 1 } END { print (NR && !binary ? "false" : "true") }')
+            fi
+          fi
           echo "required=$required" >> "$GITHUB_OUTPUT"
 
   pr-gate:
@@ -244,7 +246,7 @@ jobs:
         run: |
           case "$SCOPE_RESULT/$PPU_REQUIRED" in
             success/false)
-              echo 'No changed path requires PPU tests and no PPU run was requested.' | tee -a "$GITHUB_STEP_SUMMARY"
+              echo 'Only allowlisted documentation changed and no PPU run was requested.' | tee -a "$GITHUB_STEP_SUMMARY"
               ;;
             success/true)
               echo 'PPU tests are required. Checking approval and execution results.'
