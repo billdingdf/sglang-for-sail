@@ -188,10 +188,12 @@ class TestDsaKOnlySelection(CustomTestCase):
             )
 
     def test_graph_factory_platform_boundary(self):
+        # The Sail branch of the factory gate was reverted (per-step device
+        # readback sync under overlap + EAGLE); only ROCm creates variants.
         for sail, hip in ((True, False), (False, True), (False, False)):
             with self.subTest(sail=sail, hip=hip):
                 variants = self._variants(sail=sail, hip=hip)
-                self.assertEqual(variants is not None, sail or hip)
+                self.assertEqual(variants is not None, hip)
                 if variants is not None:
                     self.assertEqual(variants.capture_labels, ("dense", "sparse"))
 
@@ -201,7 +203,7 @@ class TestDsaKOnlySelection(CustomTestCase):
             self.assertIsNone(self._variants(sail=sail, hip=hip, dsa=False))
 
     def test_graph_selector_uses_maximum_length_and_sparse_fallback(self):
-        variants = self._variants()
+        variants = self._variants(sail=False, hip=True)
         self.assertEqual(variants.select(_batch(cpu=(1, 2048))), "dense")
         self.assertEqual(variants.select(_batch(cpu=(1, 2049))), "sparse")
         self.assertEqual(variants.select(_batch(cpu=None, device=(2048,))), "dense")
